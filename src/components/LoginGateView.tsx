@@ -18,6 +18,17 @@ interface AuthStatus {
   smtpConfigured: boolean;
   schoolName?: string;
   schoolCity?: string;
+  firebaseProjectId?: string;
+}
+
+async function readJsonSafe(resp: Response): Promise<Record<string, unknown> | null> {
+  const ct = resp.headers.get('content-type') || '';
+  if (!ct.includes('application/json')) return null;
+  try {
+    return (await resp.json()) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 interface LoginGateViewProps {
@@ -30,6 +41,7 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     initialCbtToken ? 'siswa' : 'admin'
   );
   const [status, setStatus] = useState<AuthStatus | null>(null);
+  const [apiUnavailable, setApiUnavailable] = useState(false);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [info, setInfo] = useState<string | null>(null);
@@ -54,12 +66,20 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
   useEffect(() => {
     let cancelled = false;
     fetch('/api/auth/status')
-      .then((r) => r.json())
-      .then((data: AuthStatus) => {
-        if (!cancelled) setStatus(data);
+      .then(async (r) => {
+        const data = await readJsonSafe(r);
+        if (!r.ok || !data) throw new Error('API_UNAVAILABLE');
+        return data as unknown as AuthStatus;
+      })
+      .then((data) => {
+        if (!cancelled) {
+          setApiUnavailable(false);
+          setStatus(data);
+        }
       })
       .catch(() => {
         if (!cancelled) {
+          setApiUnavailable(true);
           setStatus({
             adminClaimed: false,
             coreAdminEmail: 'mimpioriza@gmail.com',
@@ -92,12 +112,18 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     try {
       const resp = await fetch('/api/auth/claim-admin', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ password: adminPassword }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError(
+          'Server API (/api) belum aktif di deployment ini. Pastikan file vercel.json dan folder api/ sudah ikut ter-push ke GitHub lalu redeploy di Vercel.'
+        );
+        return;
+      }
       if (!resp.ok) {
-        setError(data.error || 'Gagal mengaktivasi Admin Inti.');
+        setError(String(data.error || 'Gagal mengaktivasi Admin Inti.'));
         return;
       }
       onAuthenticated(data.session as AuthSession);
@@ -116,12 +142,18 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     try {
       const resp = await fetch('/api/auth/login-staff', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ email: coreEmail, password: adminPassword }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError(
+          'Server API (/api) tidak merespons. Pastikan vercel.json dan folder api/ sudah ikut di-deploy di Vercel.'
+        );
+        return;
+      }
       if (!resp.ok) {
-        setError(data.error || 'Login Admin Inti gagal.');
+        setError(String(data.error || 'Login Admin Inti gagal.'));
         return;
       }
       onAuthenticated(data.session as AuthSession);
@@ -141,17 +173,44 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
       const idToken = await user.getIdToken();
       const resp = await fetch('/api/auth/google-admin', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ idToken }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError(
+          'Login Google berhasil, tetapi server API (/api) tidak ditemukan di deployment ini. Pastikan vercel.json dan folder api/ sudah di-push ke GitHub dan di-redeploy di Vercel.'
+        );
+        return;
+      }
       if (!resp.ok) {
-        setError(data.error || `Hanya email ${coreEmail} yang diizinkan sebagai Admin Inti.`);
+        setError(
+          String(data.error || `Hanya email ${coreEmail} yang diizinkan sebagai Admin Inti.`)
+        );
         return;
       }
       onAuthenticated(data.session as AuthSession);
-    } catch {
-      setError('Masuk Google dibatalkan atau gagal memverifikasi akun.');
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code)
+          : '';
+      const host = typeof window !== 'undefined' ? window.location.hostname : '';
+      if (code === 'auth/unauthorized-domain') {
+        setError(
+          `Domain "${host}" belum didaftarkan di Firebase Authentication. Tambahkan "${host}" pada Firebase Console > Authentication > Settings > Authorized domains, atau langsung masuk memakai form password di atas.`
+        );
+      } else if (code === 'auth/popup-blocked') {
+        setError(
+          'Jendela popup Login Google diblokir oleh browser. Izinkan popup untuk situs ini lalu coba lagi, atau masuk menggunakan password.'
+        );
+      } else if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+        setError('Jendela Login Google ditutup sebelum selesai. Silakan coba lagi.');
+      } else {
+        setError(
+          `Masuk Google gagal${code ? ` (${code})` : ''}. Pastikan domain "${host}" sudah terdaftar di Firebase Authorized Domains atau gunakan login password di atas.`
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -164,14 +223,18 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     try {
       const resp = await fetch('/api/auth/admin-reset/request', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setError(data.error || 'Gagal meminta kode reset.');
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError('Server API (/api) tidak merespons.');
         return;
       }
-      setInfo(data.message);
+      if (!resp.ok) {
+        setError(String(data.error || 'Gagal meminta kode reset.'));
+        return;
+      }
+      setInfo(String(data.message || ''));
     } catch {
       setError('Gagal menghubungi server untuk reset password.');
     } finally {
@@ -187,15 +250,19 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     try {
       const resp = await fetch('/api/auth/admin-reset/confirm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ otp: resetOtp, newPassword: resetNewPass }),
       });
-      const data = await resp.json();
-      if (!resp.ok) {
-        setError(data.error || 'Gagal mengatur ulang password.');
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError('Server API (/api) tidak merespons.');
         return;
       }
-      setInfo(data.message);
+      if (!resp.ok) {
+        setError(String(data.error || 'Gagal mengatur ulang password.'));
+        return;
+      }
+      setInfo(String(data.message || ''));
       setShowResetBox(false);
       setResetOtp('');
       setResetNewPass('');
@@ -215,12 +282,16 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
     try {
       const resp = await fetch('/api/auth/login-staff', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ email: staffEmail, password: staffPassword }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError('Server API (/api) tidak merespons. Periksa deployment Vercel Anda.');
+        return;
+      }
       if (!resp.ok) {
-        setError(data.error || 'Email atau password tidak sesuai.');
+        setError(String(data.error || 'Email atau password tidak sesuai.'));
         return;
       }
       onAuthenticated(data.session as AuthSession);
@@ -240,7 +311,7 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
       if (cbtToken.trim()) {
         const resp = await fetch('/api/cbt/verify-access', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
           body: JSON.stringify({
             nisn,
             fullName,
@@ -248,9 +319,13 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
             examToken: cbtToken,
           }),
         });
-        const data = await resp.json();
+        const data = await readJsonSafe(resp);
+        if (!data) {
+          setError('Server API (/api) tidak merespons. Periksa deployment Vercel Anda.');
+          return;
+        }
         if (!resp.ok) {
-          setError(data.error || 'Verifikasi peserta CBT gagal.');
+          setError(String(data.error || 'Verifikasi peserta CBT gagal.'));
           return;
         }
         onAuthenticated(data.session as AuthSession, data.exam as CbtExam);
@@ -259,12 +334,16 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
 
       const resp = await fetch('/api/auth/login-student', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'X-Requested-With': 'XMLHttpRequest' },
         body: JSON.stringify({ nisn, fullName, password: studentPassword }),
       });
-      const data = await resp.json();
+      const data = await readJsonSafe(resp);
+      if (!data) {
+        setError('Server API (/api) tidak merespons. Periksa deployment Vercel Anda.');
+        return;
+      }
       if (!resp.ok) {
-        setError(data.error || 'NISN, Nama Lengkap, atau Password tidak sesuai.');
+        setError(String(data.error || 'NISN, Nama Lengkap, atau Password tidak sesuai.'));
         return;
       }
       onAuthenticated(data.session as AuthSession);
@@ -377,6 +456,11 @@ export function LoginGateView({ initialCbtToken, onAuthenticated }: LoginGateVie
             </button>
           </div>
 
+          {apiUnavailable && !error && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/95 px-4 py-3 text-xs font-semibold text-amber-900">
+              Server API (/api) belum merespons. Jika aplikasi di-deploy ke Vercel, pastikan file <span className="font-mono-num">vercel.json</span> dan folder <span className="font-mono-num">api/</span> ikut ter-push ke GitHub lalu lakukan Redeploy.
+            </div>
+          )}
           {error && (
             <div className="rounded-xl border border-rose-200 bg-rose-50/95 px-4 py-3 text-xs font-semibold text-rose-800">
               {error}
