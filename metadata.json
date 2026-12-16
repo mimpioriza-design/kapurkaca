@@ -1,0 +1,6 @@
+{
+  "name": "KapurKaca — Administrasi Guru Satu Semester",
+  "description": "Aplikasi administrasi guru satu semester bertema kaca buram (frosted glass) lengkap dengan CP, TP, ATP, Prota, Promes, Silabus, Modul Ajar, LKPD, Asesmen, Presensi, Jurnal, Nilai, Rapor, Supervisi, serta cetak A4 dan ekspor Word berkop surat, logo, dan tanda tangan Kepala Sekolah/Yayasan.",
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
